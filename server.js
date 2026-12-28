@@ -1,98 +1,116 @@
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-const express = require('express');
-const cors = require('cors');
-const axios = require('axios');
-const https = require('https');
+```javascript
+const http = require("http");
+const { WebSocketServer } = require("ws");
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-app.use(cors());
-app.use(express.json());
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+const PORT = process.env.PORT || 8080;
 
-// 🔥 JADUI RADAR FUNCTION: API ke JSON me ghus kar sirf .m3u8 link ko dhoondh nikalna
-function findM3u8(obj) {
-    let foundLink = null;
-    function search(item) {
-        if (foundLink) return; // Agar mil gaya toh baaki mat dhoondho
-        if (typeof item === 'string' && item.includes('.m3u8') && item.startsWith('http')) {
-            foundLink = item;
-            return;
-        }
-        if (typeof item === 'object' && item !== null) {
-            Object.values(item).forEach(search);
-        }
-    }
-    search(obj);
-    return foundLink;
-}
-
-app.get('/', (req, res) => res.send('SteroMax Ultimate M3U8 Hunter is LIVE! 🚀'));
-
-app.get('/api/get-video', async (req, res) => {
-    try {
-        const { title, ep } = req.query;
-        console.log(`\n[HUNTER ACTIVE] Target: ${title}, Episode: ${ep}`);
-
-        let streamLink = "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8"; 
-        let success = false;
-
-        if (title) {
-            const cleanTitle = title.split(':')[0].trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
-            
-            // RASTA 1: AMVSTR API (Dedicated Anime Scraper)
-            if (!success) {
-                try {
-                    console.log(`➡️ Try 1: AMVSTR Anime API...`);
-                    const search = await axios.get(`https://api.amvstr.me/api/v2/search?q=${cleanTitle}`, { timeout: 8000, httpsAgent });
-                    
-                    if (search.data.results && search.data.results.length > 0) {
-                        const animeId = search.data.results[0].id;
-                        const streamRes = await axios.get(`https://api.amvstr.me/api/v1/episode/${animeId}-episode-${ep}`, { timeout: 8000, httpsAgent });
-                        
-                        // Jadui radar se link nikalo
-                        const magicLink = findM3u8(streamRes.data);
-                        if (magicLink) {
-                            streamLink = magicLink;
-                            console.log(`🔥 AMVSTR SUCCESS (Link Chura Liya): ${streamLink}`);
-                            success = true;
-                        }
-                    }
-                } catch (e) { console.error(`❌ AMVSTR Fail:`, e.message); }
-            }
-
-            // RASTA 2: Zoro (AniWatch) API via Delusionz
-            if (!success) {
-                try {
-                    console.log(`➡️ Try 2: Zoro (AniWatch) API...`);
-                    const search = await axios.get(`https://c.delusionz.xyz/anime/zoro/${cleanTitle}`, { timeout: 8000, httpsAgent });
-                    
-                    if (search.data.results && search.data.results.length > 0) {
-                        const animeId = search.data.results[0].id;
-                        const infoRes = await axios.get(`https://c.delusionz.xyz/anime/zoro/info?id=${animeId}`, { timeout: 8000, httpsAgent });
-                        
-                        if (infoRes.data.episodes) {
-                            const epData = infoRes.data.episodes.find(e => e.number === parseInt(ep));
-                            if (epData) {
-                                const streamRes = await axios.get(`https://c.delusionz.xyz/anime/zoro/watch?episodeId=${epData.id}`, { timeout: 8000, httpsAgent });
-                                const magicLink = findM3u8(streamRes.data);
-                                if (magicLink) {
-                                    streamLink = magicLink;
-                                    console.log(`🔥 ZORO SUCCESS (Link Chura Liya): ${streamLink}`);
-                                    success = true;
-                                }
-                            }
-                        }
-                    }
-                } catch (e) { console.error(`❌ Zoro Fail:`, e.message); }
-            }
-        }
-
-        return res.json({ success: true, title, episode: ep, videoLink: streamLink });
-    } catch (error) {
-        console.error("Backend Crash:", error);
-        return res.status(500).json({ success: false });
-    }
+// HTTP Health Check (keeps Render live)
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ status: "online", engine: "SteroMax 3D WS Server" }));
 });
 
-app.listen(PORT, () => console.log(`SteroStream Hunter Engine RUNNING on PORT ${PORT}`));
+const wss = new WebSocketServer({ server });
+
+// rooms: Map<worldId, Map<uid, { ws, state }>>
+const rooms = new Map();
+
+function getRoom(worldId) {
+  if (!rooms.has(worldId)) rooms.set(worldId, new Map());
+  return rooms.get(worldId);
+}
+
+function broadcastRoom(worldId, payload, excludeUid = null) {
+  const room = rooms.get(worldId);
+  if (!room) return;
+  const msg = JSON.stringify(payload);
+  for (const [uid, client] of room.entries()) {
+    if (uid !== excludeUid && client.ws.readyState === 1) {
+      client.ws.send(msg);
+    }
+  }
+}
+
+wss.on("connection", (ws) => {
+  let myWorldId = null;
+  let myUid = null;
+
+  ws.on("message", (raw) => {
+    let data;
+    try { data = JSON.parse(raw.toString()); } catch { return; }
+
+    // 1. Live Ping-Pong for accurate MS meter
+    if (data.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong", t: data.t }));
+      return;
+    }
+
+    // 2. Join 3D World Room
+    if (data.type === "join" && data.worldId && data.uid) {
+      myWorldId = String(data.worldId);
+      myUid = String(data.uid);
+      const room = getRoom(myWorldId);
+
+      const initialState = {
+        uid: myUid,
+        name: data.name || "Player",
+        x: Number(data.x) || 0,
+        y: Number(data.y) || 2,
+        z: Number(data.z) || 0,
+        rotY: Number(data.rotY) || 0,
+        moving: false,
+        avatar: data.avatar || {}
+      };
+      room.set(myUid, { ws, state: initialState });
+
+      // Send full room snapshot to newly joined player
+      const players = {};
+      for (const [uid, c] of room.entries()) players[uid] = c.state;
+      ws.send(JSON.stringify({ type: "snapshot", players }));
+
+      // Notify others in the same 3D world
+      broadcastRoom(myWorldId, { type: "player_join", player: initialState }, myUid);
+      return;
+    }
+
+    // 3. Real-Time Movement Sync (20Hz)
+    if (data.type === "move" && myWorldId && myUid) {
+      const room = rooms.get(myWorldId);
+      const me = room && room.get(myUid);
+      if (!me) return;
+
+      me.state.x = Number(data.x) || 0;
+      me.state.y = Number(data.y) || 0;
+      me.state.z = Number(data.z) || 0;
+      me.state.rotY = Number(data.rotY) || 0;
+      me.state.moving = !!data.moving;
+      if (data.avatar) me.state.avatar = data.avatar;
+
+      broadcastRoom(myWorldId, {
+        type: "player_move",
+        uid: myUid,
+        x: me.state.x,
+        y: me.state.y,
+        z: me.state.z,
+        rotY: me.state.rotY,
+        moving: me.state.moving
+      }, myUid);
+    }
+  });
+
+  ws.on("close", () => {
+    if (myWorldId && myUid) {
+      const room = rooms.get(myWorldId);
+      if (room) {
+        room.delete(myUid);
+        broadcastRoom(myWorldId, { type: "player_leave", uid: myUid });
+        if (room.size === 0) rooms.delete(myWorldId);
+      }
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`SteroMax Multiplayer Server running on port ${PORT}`);
+});
+```
