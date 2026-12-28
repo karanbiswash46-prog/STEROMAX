@@ -1,4 +1,3 @@
-```javascript
 const http = require("http");
 const { WebSocketServer } = require("ws");
 
@@ -150,4 +149,3 @@ wss.on("connection", (ws) => {
 server.listen(PORT, () => {
   console.log(`SteroMax Multiplayer Server running on port ${PORT}`);
 });
-```
