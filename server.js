@@ -1,4 +1,3 @@
-```javascript
 /**
  * =============================================================================
  * SteroMax 3D — Authoritative WebSocket Multiplayer Server (V4.1 Anti-Cheat)
@@ -682,4 +681,3 @@ wss.on("connection", (ws, req) => {
 server.listen(PORT, () => {
   console.log(`SteroMax Multiplayer Server V4.1 (Anti-Cheat + Clip Sync) running on port ${PORT}`);
 });
-```
