@@ -1,16 +1,12 @@
+```javascript
 /**
  * =============================================================================
- * SteroMax 3D — Authoritative WebSocket Multiplayer Server (V4 Anti-Cheat)
+ * SteroMax 3D — Authoritative WebSocket Multiplayer Server (V4.1 Anti-Cheat)
  * =============================================================================
- * 8-Layer Server-Side Security & Anti-Cheat Protections:
- *  1. Payload Cap (32KB) + Per-IP Connection Limit (stops memory/bot DDoS)
- *  2. Packet Rate Limiter (45 msg/sec) + Auto-Kick on flood
- *  3. NaN / Infinity / Out-of-Bounds Coordinate Guard (stops 3D client freezes)
- *  4. Anti-Speedhack & Teleport Rubber-Banding (allows Dash/JumpPad/Knockback)
- *  5. Anti-Kill-Aura & Reach Check (3D distance <= 9.5 studs, 220ms hit CD)
- *  6. Anti-Godmode HP Guard (blocks fake +9999 HP & dead/finisher heals)
- *  7. Anti-Finisher Spoof (caps Low-HP threshold <= 35% & 6s finisher CD)
- *  8. Chat / Event Spam Guard + Dead-Socket Heartbeat Sweeper
+ * Features:
+ *  - 8-Layer Anti-Cheat & DDoS Shield
+ *  - Authoritative HP + Dual-Player Low-HP Finisher Sync
+ *  - 1:1 Custom Animator Clip ID Sync (finisher_start & player_anim)
  * =============================================================================
  */
 
@@ -19,37 +15,29 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 8080;
 
-// =============================================================================
-// SECURITY & ANTI-CHEAT CONFIGURATION CONSTANTS
-// =============================================================================
 const LIMITS = {
-  MAX_PAYLOAD_BYTES: 32 * 1024,       // 32 KB max per WebSocket message
-  MAX_CONNS_PER_IP: 10,               // Max concurrent sockets from one IP
-  MAX_ROOM_PLAYERS: 50,               // Max players in a single 3D world room
-  MAX_MSGS_PER_SEC: 45,               // Rate limit per socket
-  MAX_STRIKES_BEFORE_KICK: 10,        // Kick blatant cheaters after 10 strikes
-  WORLD_BOUND: 1500,                  // Valid coordinate range [-1500, 1500]
-  MAX_BURST_SPEED: 46,                // Studs/sec (allows Sprint + Dash + Knockback)
-  MAX_HIT_RANGE: 9.5,                 // Max melee/slash reach (with ping buffer)
-  MIN_HIT_INTERVAL_MS: 220,           // Anti kill-aura spam cooldown
-  MAX_SINGLE_DAMAGE: 45,              // Max damage per hit
-  MAX_KNOCKBACK_XZ: 2.2,              // Max horizontal knockback velocity
-  MAX_KNOCKBACK_Y: 1.2,               // Max vertical knockback velocity
-  MAX_FINISHER_THRESHOLD_PCT: 35,     // Prevent instant-kill finisher spoof at 100% HP
-  FINISHER_COOLDOWN_MS: 6000,         // Min cooldown between finishers per attacker
-  MIN_CHAT_INTERVAL_MS: 800,          // Anti chat-bubble spam
-  MAX_EVENT_BYTES: 2048,              // Max Stero.net payload size
-  MAX_AVATAR_BYTES: 4096              // Max avatar JSON size
+  MAX_PAYLOAD_BYTES: 32 * 1024,
+  MAX_CONNS_PER_IP: 10,
+  MAX_ROOM_PLAYERS: 50,
+  MAX_MSGS_PER_SEC: 45,
+  MAX_STRIKES_BEFORE_KICK: 10,
+  WORLD_BOUND: 1500,
+  MAX_BURST_SPEED: 46,
+  MAX_HIT_RANGE: 9.5,
+  MIN_HIT_INTERVAL_MS: 220,
+  MAX_SINGLE_DAMAGE: 45,
+  MAX_KNOCKBACK_XZ: 2.2,
+  MAX_KNOCKBACK_Y: 1.2,
+  MAX_FINISHER_THRESHOLD_PCT: 35,
+  FINISHER_COOLDOWN_MS: 6000,
+  MIN_CHAT_INTERVAL_MS: 800,
+  MAX_EVENT_BYTES: 2048,
+  MAX_AVATAR_BYTES: 4096
 };
 
-// Track active connections per IP & multiplayer rooms
 const ipConnCounts = new Map();
-// Map<worldId, Map<uid, { ws, state, meta, finisherTimer }>>
 const rooms = new Map();
 
-// =============================================================================
-// HTTP HEALTH ENDPOINT
-// =============================================================================
 const server = http.createServer((req, res) => {
   res.writeHead(200, {
     "Content-Type": "application/json",
@@ -61,7 +49,7 @@ const server = http.createServer((req, res) => {
   res.end(
     JSON.stringify({
       status: "online",
-      engine: "SteroMax 3D WS Server V4 (Anti-Cheat Fortress)",
+      engine: "SteroMax 3D WS Server V4.1 (Anti-Cheat + 1:1 Clip Sync)",
       activeRooms: rooms.size,
       activePlayers: totalPlayers,
       uptimeSeconds: Math.floor(process.uptime())
@@ -74,9 +62,6 @@ const wss = new WebSocketServer({
   maxPayload: LIMITS.MAX_PAYLOAD_BYTES
 });
 
-// =============================================================================
-// HELPER UTILITIES & SANITIZERS
-// =============================================================================
 function getClientIp(req) {
   const fwd = req.headers["x-forwarded-for"];
   if (typeof fwd === "string" && fwd.length > 0) {
@@ -166,7 +151,6 @@ function removePlayerFromRoom(worldId, uid, wsInstance = null) {
   const existing = room.get(uid);
   if (wsInstance && existing && existing.ws !== wsInstance) return;
 
-  // Release finisher partner immediately if someone disconnects mid-cutscene
   if (existing && existing.state && existing.state.inFinisher) {
     const partnerUid = existing.state.finisherPartner;
     unlockFinisherPair(worldId, uid, partnerUid);
@@ -191,9 +175,6 @@ function addCheatStrike(client, reason) {
   }
 }
 
-// =============================================================================
-// HEARTBEAT SWEEPER (PREVENTS ZOMBIE CONNECTIONS & RAM LEAKS)
-// =============================================================================
 const heartbeatInterval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
@@ -211,14 +192,10 @@ const heartbeatInterval = setInterval(() => {
 
 wss.on("close", () => clearInterval(heartbeatInterval));
 
-// =============================================================================
-// MAIN WEBSOCKET CONNECTION HANDLER
-// =============================================================================
 wss.on("connection", (ws, req) => {
   const clientIp = getClientIp(req);
   const currentIpCount = ipConnCounts.get(clientIp) || 0;
 
-  // Layer 1: Per-IP Bot / Flood Protection
   if (currentIpCount >= LIMITS.MAX_CONNS_PER_IP) {
     try {
       ws.close(4029, "Too many connections");
@@ -235,7 +212,6 @@ wss.on("connection", (ws, req) => {
   let myWorldId = null;
   let myUid = null;
 
-  // Layer 2: Per-Socket Sliding Window Rate Limiter
   let msgWindowStart = Date.now();
   let msgCountInWindow = 0;
   let rateViolations = 0;
@@ -273,17 +249,11 @@ wss.on("connection", (ws, req) => {
 
     const now = Date.now();
 
-    // -------------------------------------------------------------------------
-    // 1. LIVE PING-PONG METER
-    // -------------------------------------------------------------------------
     if (data.type === "ping") {
       safeSend(ws, { type: "pong", t: Number(data.t) || 0 });
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 2. JOIN 3D WORLD ROOM (WITH ROOM CAP & SANITIZATION)
-    // -------------------------------------------------------------------------
     if (data.type === "join") {
       const nextWorldId = cleanId(data.worldId, 64);
       const nextUid = cleanId(data.uid, 64);
@@ -299,7 +269,6 @@ wss.on("connection", (ws, req) => {
         removePlayerFromRoom(myWorldId, myUid, ws);
       }
 
-      // Close stale duplicate socket if same UID reconnects
       const prevClient = room.get(nextUid);
       if (prevClient && prevClient.ws && prevClient.ws !== ws) {
         try {
@@ -361,15 +330,11 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // All other commands require an authenticated joined room session
     if (!myWorldId || !myUid) return;
     const room = rooms.get(myWorldId);
     const me = room ? room.get(myUid) : null;
     if (!me || me.ws !== ws) return;
 
-    // -------------------------------------------------------------------------
-    // 3. REAL-TIME MOVEMENT SYNC + ANTI-SPEEDHACK / ANTI-TELEPORT
-    // -------------------------------------------------------------------------
     if (data.type === "move") {
       if (me.state.inFinisher || !me.state.alive) return;
 
@@ -378,14 +343,12 @@ wss.on("connection", (ws, req) => {
       const nz = clampFinite(data.z, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, me.state.z);
       const nrot = clampFinite(data.rotY, -100, 100, me.state.rotY);
 
-      // Speed / Teleport check (grace period of 2s after join or respawn for spawn pads)
       const dtSec = Math.max(0.05, (now - me.meta.lastMoveAt) / 1000);
       const inGrace = now - me.meta.lastRespawnAt < 2000 || now - me.meta.joinedAt < 2000;
       const distXZ = Math.hypot(nx - me.state.x, nz - me.state.z);
-      const maxAllowedDist = LIMITS.MAX_BURST_SPEED * dtSec + 8.5; // +8.5 buffer for lag spikes & dashes
+      const maxAllowedDist = LIMITS.MAX_BURST_SPEED * dtSec + 8.5;
 
       if (!inGrace && distXZ > maxAllowedDist) {
-        // Reject impossible teleport & record strike (rubber-band protection)
         addCheatStrike(me, `teleport_speed (${distXZ.toFixed(1)} studs)`);
         return;
       }
@@ -419,11 +382,7 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 4. ANTI-GODMODE HP SYNC (STRICT SERVER VALIDATION)
-    // -------------------------------------------------------------------------
     if (data.type === "hp_sync") {
-      // Never allow healing while dead, inside a finisher, or right after taking PvP damage
       if (!me.state.alive || me.state.inFinisher) return;
 
       const reqMax = clampFinite(data.maxHp, 50, 200, me.state.maxHp || 100);
@@ -431,34 +390,26 @@ wss.on("connection", (ws, req) => {
 
       const reqHp = clampFinite(data.hp, 0, me.state.maxHp, me.state.hp);
       if (reqHp < me.state.hp) {
-        // Client reporting environmental damage (lava/trap/NPC) is always allowed
         me.state.hp = reqHp;
         me.meta.lastDamagedAt = now;
         return;
       }
 
-      // Client requesting HP increase (passive regen or Heal Aura skill)
       const healDelta = reqHp - me.state.hp;
       if (healDelta <= 0) return;
-      if (now - me.meta.lastDamagedAt < 1200) return; // Block instant combat god-mode heal
+      if (now - me.meta.lastDamagedAt < 1200) return;
 
       if (healDelta <= 6) {
-        // Normal passive regen
         me.state.hp = Math.min(me.state.maxHp, me.state.hp + healDelta);
       } else if (healDelta <= 45 && now - me.meta.lastHealAt >= 2500) {
-        // Legitimate Heal Aura skill (max +45 HP every 2.5s)
         me.state.hp = Math.min(me.state.maxHp, me.state.hp + healDelta);
         me.meta.lastHealAt = now;
       } else {
-        // Blatant god-mode HP injection attempt!
         addCheatStrike(me, `fake_hp_boost (+${healDelta})`);
       }
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 5. ANTI-SPAM 3D FLOATING CHAT BUBBLES
-    // -------------------------------------------------------------------------
     if (data.type === "chat_bubble") {
       if (now - me.meta.lastChatAt < LIMITS.MIN_CHAT_INTERVAL_MS) return;
       const text = cleanText(data.text, 70);
@@ -473,9 +424,6 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 6. AUTHORITATIVE PVP HIT + ANTI-REACH / ANTI-KILL-AURA / LOW-HP FINISHER
-    // -------------------------------------------------------------------------
     if (data.type === "pvp_hit") {
       const targetUid = cleanId(data.targetUid, 64);
       const target = room.get(targetUid);
@@ -483,13 +431,11 @@ wss.on("connection", (ws, req) => {
       if (!me.state.alive || !target.state.alive) return;
       if (me.state.inFinisher || target.state.inFinisher) return;
 
-      // Anti-Kill-Aura Speed Check (min 220ms between hits)
       if (now - me.meta.lastHitSentAt < LIMITS.MIN_HIT_INTERVAL_MS) {
         addCheatStrike(me, "hit_spam");
         return;
       }
 
-      // Server-Side 3D Reach Verification (blocks cross-map kill hacks!)
       const dist3D = Math.hypot(
         target.state.x - me.state.x,
         target.state.y - me.state.y,
@@ -512,7 +458,6 @@ wss.on("connection", (ws, req) => {
       const nextHp = Math.max(0, currentHp - finalDamage);
       target.meta.lastDamagedAt = now;
 
-      // Server-Authoritative Low-HP Finisher Check (Caps threshold <= 35% + 6s cooldown)
       const finCfg = data.finisher && typeof data.finisher === "object" ? data.finisher : null;
       const canFinish = finCfg && !blocked && now - me.meta.lastFinisherAt >= LIMITS.FINISHER_COOLDOWN_MS;
       const thresholdPct = canFinish
@@ -522,7 +467,7 @@ wss.on("connection", (ws, req) => {
 
       if (isLowHp) {
         me.meta.lastFinisherAt = now;
-        const durationMs = Math.round(clampFinite(finCfg.durationMs, 2500, 8000, 5000));
+        const durationMs = Math.round(clampFinite(finCfg.durationMs, 1500, 8500, 5000));
         me.state.inFinisher = true;
         me.state.finisherPartner = targetUid;
         target.state.inFinisher = true;
@@ -531,6 +476,7 @@ wss.on("connection", (ws, req) => {
 
         const cleanFinisher = {
           name: cleanText(finCfg.name || "FINISHER", 36) || "FINISHER",
+          clipId: cleanId(finCfg.clipId, 48),
           style: cleanText(finCfg.style || "custom", 24),
           color: cleanText(finCfg.color || "#38bdf8", 16),
           coreColor: cleanText(finCfg.coreColor || "#ffffff", 16),
@@ -552,12 +498,12 @@ wss.on("connection", (ws, req) => {
             x: target.state.x,
             y: target.state.y,
             z: target.state.z,
+            facingYaw: clampFinite(me.state.rotY, -100, 100, 0),
             finisher: cleanFinisher
           },
           null
         );
 
-        // Failsafe timer: auto-completes finisher even if attacker loses connection
         const wId = myWorldId;
         const aUid = myUid;
         const tUid = targetUid;
@@ -580,7 +526,6 @@ wss.on("connection", (ws, req) => {
         return;
       }
 
-      // Standard Authoritative PvP Hit
       target.state.hp = nextHp;
       if (nextHp <= 0) {
         target.state.alive = false;
@@ -609,9 +554,6 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 7. FINISHER CUTSCENE COMPLETE (VERIFIED ATTACKER ONLY)
-    // -------------------------------------------------------------------------
     if (data.type === "finisher_end") {
       if (!me.state.inFinisher) return;
       const targetUid = me.state.finisherPartner;
@@ -632,9 +574,6 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 8. ATTACK / SKILL ANIMATION SYNC (RATE-LIMITED)
-    // -------------------------------------------------------------------------
     if (data.type === "player_anim") {
       if (now - me.meta.lastAnimAt < 120) return;
       me.meta.lastAnimAt = now;
@@ -645,6 +584,7 @@ wss.on("connection", (ws, req) => {
           type: "player_anim",
           uid: myUid,
           anim: cleanText(data.anim || "katana_slash", 28),
+          clipId: cleanId(data.clipId, 48),
           fxColor: cleanText(data.fxColor || "#00d2ff", 16),
           x: me.state.x,
           y: me.state.y,
@@ -656,9 +596,6 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 9. REMOTE BREAK-JOINTS DEATH & VERIFIED RESPAWN
-    // -------------------------------------------------------------------------
     if (data.type === "player_death") {
       if (!me.state.alive || me.state.inFinisher) return;
       me.state.alive = false;
@@ -674,7 +611,6 @@ wss.on("connection", (ws, req) => {
     }
 
     if (data.type === "player_respawn") {
-      // Prevent instant zero-second respawn exploit
       if (me.state.alive && now - me.meta.lastDeathAt < 1000) return;
       me.state.alive = true;
       me.state.hp = me.state.maxHp || 100;
@@ -694,9 +630,6 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // -------------------------------------------------------------------------
-    // 10. UNIVERSAL CREATOR ROOM EVENTS (Stero.net — SPAM & SIZE GUARDED)
-    // -------------------------------------------------------------------------
     if (data.type === "game_event") {
       if (now - me.meta.eventWindowStart >= 5000) {
         me.meta.eventWindowStart = now;
@@ -747,5 +680,6 @@ wss.on("connection", (ws, req) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`SteroMax Multiplayer Server V4 (Anti-Cheat) running on port ${PORT}`);
+  console.log(`SteroMax Multiplayer Server V4.1 (Anti-Cheat + Clip Sync) running on port ${PORT}`);
 });
+```
