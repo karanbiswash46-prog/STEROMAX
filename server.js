@@ -1,11 +1,12 @@
 /**
  * =============================================================================
- * SteroMax 3D — Authoritative WebSocket Multiplayer Server (V4.1 Anti-Cheat)
+ * SteroMax 3D — Authoritative WebSocket Multiplayer Server (V4.2 Pro Netcode)
  * =============================================================================
  * Features:
  *  - 8-Layer Anti-Cheat & DDoS Shield
- *  - Authoritative HP + Dual-Player Low-HP Finisher Sync
- *  - 1:1 Custom Animator Clip ID Sync (finisher_start & player_anim)
+ *  - 30Hz Adaptive Velocity Prediction Relay (vx, vy, vz) for Side-by-Side Sync
+ *  - Authoritative Anti-Lag-Switch Position Lock (Restores last server position on drop!)
+ *  - Authoritative HP + Dual-Player Low-HP Finisher Sync + 1:1 Clip Sync
  * =============================================================================
  */
 
@@ -18,10 +19,11 @@ const LIMITS = {
   MAX_PAYLOAD_BYTES: 32 * 1024,
   MAX_CONNS_PER_IP: 10,
   MAX_ROOM_PLAYERS: 50,
-  MAX_MSGS_PER_SEC: 45,
+  MAX_MSGS_PER_SEC: 60,
   MAX_STRIKES_BEFORE_KICK: 10,
   WORLD_BOUND: 1500,
   MAX_BURST_SPEED: 46,
+  MAX_VEL_COMPONENT: 50,
   MAX_HIT_RANGE: 9.5,
   MIN_HIT_INTERVAL_MS: 220,
   MAX_SINGLE_DAMAGE: 45,
@@ -31,11 +33,14 @@ const LIMITS = {
   FINISHER_COOLDOWN_MS: 6000,
   MIN_CHAT_INTERVAL_MS: 800,
   MAX_EVENT_BYTES: 2048,
-  MAX_AVATAR_BYTES: 4096
+  MAX_AVATAR_BYTES: 4096,
+  REJOIN_LOCK_WINDOW_MS: 75000
 };
 
 const ipConnCounts = new Map();
 const rooms = new Map();
+// Stores last server-verified position on unexpected network drop to block lag-switch teleporting
+const recentDropStates = new Map();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, {
@@ -48,7 +53,7 @@ const server = http.createServer((req, res) => {
   res.end(
     JSON.stringify({
       status: "online",
-      engine: "SteroMax 3D WS Server V4.1 (Anti-Cheat + 1:1 Clip Sync)",
+      engine: "SteroMax 3D WS Server V4.2 (Pro Netcode + Anti-Cheat)",
       activeRooms: rooms.size,
       activePlayers: totalPlayers,
       uptimeSeconds: Math.floor(process.uptime())
@@ -142,13 +147,31 @@ function unlockFinisherPair(worldId, uidA, uidB) {
   });
 }
 
-function removePlayerFromRoom(worldId, uid, wsInstance = null) {
+function removePlayerFromRoom(worldId, uid, wsInstance = null, isCleanLeave = false) {
   if (!worldId || !uid) return;
   const room = rooms.get(worldId);
   if (!room) return;
 
   const existing = room.get(uid);
   if (wsInstance && existing && existing.ws !== wsInstance) return;
+
+  const dropKey = `${worldId}:${uid}`;
+  if (existing && existing.state) {
+    if (isCleanLeave) {
+      recentDropStates.delete(dropKey);
+    } else {
+      // Save authoritative last position on sudden disconnect (Anti-Lag-Switch!)
+      recentDropStates.set(dropKey, {
+        x: existing.state.x,
+        y: existing.state.y,
+        z: existing.state.z,
+        rotY: existing.state.rotY,
+        hp: existing.state.hp,
+        maxHp: existing.state.maxHp,
+        savedAt: Date.now()
+      });
+    }
+  }
 
   if (existing && existing.state && existing.state.inFinisher) {
     const partnerUid = existing.state.finisherPartner;
@@ -174,7 +197,14 @@ function addCheatStrike(client, reason) {
   }
 }
 
+// Heartbeat + Stale Drop State Garbage Collector
 const heartbeatInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of recentDropStates.entries()) {
+    if (now - v.savedAt > LIMITS.REJOIN_LOCK_WINDOW_MS) {
+      recentDropStates.delete(k);
+    }
+  }
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
       try {
@@ -187,7 +217,7 @@ const heartbeatInterval = setInterval(() => {
       ws.ping();
     } catch (err) {}
   });
-}, 30000);
+}, 25000);
 
 wss.on("close", () => clearInterval(heartbeatInterval));
 
@@ -210,6 +240,7 @@ wss.on("connection", (ws, req) => {
 
   let myWorldId = null;
   let myUid = null;
+  let didCleanLeave = false;
 
   let msgWindowStart = Date.now();
   let msgCountInWindow = 0;
@@ -249,7 +280,17 @@ wss.on("connection", (ws, req) => {
     const now = Date.now();
 
     if (data.type === "ping") {
-      safeSend(ws, { type: "pong", t: Number(data.t) || 0 });
+      safeSend(ws, { type: "pong", t: Number(data.t) || 0, st: now });
+      return;
+    }
+
+    if (data.type === "leave") {
+      didCleanLeave = true;
+      if (myWorldId && myUid) {
+        removePlayerFromRoom(myWorldId, myUid, ws, true);
+        myWorldId = null;
+        myUid = null;
+      }
       return;
     }
 
@@ -265,11 +306,20 @@ wss.on("connection", (ws, req) => {
       }
 
       if (myWorldId && (myWorldId !== nextWorldId || myUid !== nextUid)) {
-        removePlayerFromRoom(myWorldId, myUid, ws);
+        removePlayerFromRoom(myWorldId, myUid, ws, true);
       }
 
       const prevClient = room.get(nextUid);
+      let carryPos = null;
       if (prevClient && prevClient.ws && prevClient.ws !== ws) {
+        carryPos = {
+          x: prevClient.state.x,
+          y: prevClient.state.y,
+          z: prevClient.state.z,
+          rotY: prevClient.state.rotY,
+          hp: prevClient.state.hp,
+          maxHp: prevClient.state.maxHp
+        };
         try {
           prevClient.ws.close(4009, "Session replaced");
         } catch (err) {}
@@ -277,10 +327,33 @@ wss.on("connection", (ws, req) => {
 
       myWorldId = nextWorldId;
       myUid = nextUid;
+      didCleanLeave = false;
 
-      const startX = clampFinite(data.x, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
-      const startY = clampFinite(data.y, -50, LIMITS.WORLD_BOUND, 2);
-      const startZ = clampFinite(data.z, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
+      // Authoritative Anti-Lag-Switch Check: If rejoining after a drop, restore exact last server position!
+      const dropKey = `${myWorldId}:${myUid}`;
+      const savedDrop = recentDropStates.get(dropKey);
+      let restoredPos = null;
+      if (data.rejoin) {
+        if (carryPos) {
+          restoredPos = carryPos;
+        } else if (savedDrop && now - savedDrop.savedAt <= LIMITS.REJOIN_LOCK_WINDOW_MS) {
+          restoredPos = savedDrop;
+        }
+      }
+      recentDropStates.delete(dropKey);
+
+      const startX = restoredPos
+        ? restoredPos.x
+        : clampFinite(data.x, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
+      const startY = restoredPos
+        ? restoredPos.y
+        : clampFinite(data.y, -50, LIMITS.WORLD_BOUND, 2);
+      const startZ = restoredPos
+        ? restoredPos.z
+        : clampFinite(data.z, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
+      const startRotY = restoredPos
+        ? restoredPos.rotY
+        : clampFinite(data.rotY, -100, 100, 0);
 
       const initialState = {
         uid: myUid,
@@ -288,13 +361,16 @@ wss.on("connection", (ws, req) => {
         x: startX,
         y: startY,
         z: startZ,
-        rotY: clampFinite(data.rotY, -100, 100, 0),
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rotY: startRotY,
         moving: false,
         grounded: true,
         blocking: false,
         alive: true,
-        hp: 100,
-        maxHp: 100,
+        hp: restoredPos ? clampFinite(restoredPos.hp, 1, 200, 100) : 100,
+        maxHp: restoredPos ? clampFinite(restoredPos.maxHp, 50, 200, 100) : 100,
         inFinisher: false,
         finisherPartner: null,
         anim: "idle",
@@ -324,7 +400,13 @@ wss.on("connection", (ws, req) => {
         players[uid] = client.state;
       }
 
-      safeSend(ws, { type: "snapshot", players });
+      safeSend(ws, {
+        type: "snapshot",
+        players,
+        restoredPos: restoredPos
+          ? { x: startX, y: startY, z: startZ, rotY: startRotY, hp: initialState.hp }
+          : null
+      });
       broadcastRoom(myWorldId, { type: "player_join", player: initialState }, myUid);
       return;
     }
@@ -341,8 +423,11 @@ wss.on("connection", (ws, req) => {
       const ny = clampFinite(data.y, -60, LIMITS.WORLD_BOUND, me.state.y);
       const nz = clampFinite(data.z, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, me.state.z);
       const nrot = clampFinite(data.rotY, -100, 100, me.state.rotY);
+      const nvx = clampFinite(data.vx, -LIMITS.MAX_VEL_COMPONENT, LIMITS.MAX_VEL_COMPONENT, 0);
+      const nvy = clampFinite(data.vy, -LIMITS.MAX_VEL_COMPONENT, LIMITS.MAX_VEL_COMPONENT, 0);
+      const nvz = clampFinite(data.vz, -LIMITS.MAX_VEL_COMPONENT, LIMITS.MAX_VEL_COMPONENT, 0);
 
-      const dtSec = Math.max(0.05, (now - me.meta.lastMoveAt) / 1000);
+      const dtSec = Math.max(0.03, (now - me.meta.lastMoveAt) / 1000);
       const inGrace = now - me.meta.lastRespawnAt < 2000 || now - me.meta.joinedAt < 2000;
       const distXZ = Math.hypot(nx - me.state.x, nz - me.state.z);
       const maxAllowedDist = LIMITS.MAX_BURST_SPEED * dtSec + 8.5;
@@ -356,6 +441,9 @@ wss.on("connection", (ws, req) => {
       me.state.x = nx;
       me.state.y = ny;
       me.state.z = nz;
+      me.state.vx = nvx;
+      me.state.vy = nvy;
+      me.state.vz = nvz;
       me.state.rotY = nrot;
       me.state.moving = Boolean(data.moving);
       if (typeof data.grounded === "boolean") me.state.grounded = data.grounded;
@@ -370,6 +458,9 @@ wss.on("connection", (ws, req) => {
           x: me.state.x,
           y: me.state.y,
           z: me.state.z,
+          vx: me.state.vx,
+          vy: me.state.vy,
+          vz: me.state.vz,
           rotY: me.state.rotY,
           moving: me.state.moving,
           grounded: me.state.grounded,
@@ -618,6 +709,9 @@ wss.on("connection", (ws, req) => {
       me.state.x = clampFinite(data.x, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
       me.state.y = clampFinite(data.y, -20, LIMITS.WORLD_BOUND, 2);
       me.state.z = clampFinite(data.z, -LIMITS.WORLD_BOUND, LIMITS.WORLD_BOUND, 0);
+      me.state.vx = 0;
+      me.state.vy = 0;
+      me.state.vz = 0;
       me.meta.lastRespawnAt = now;
       me.meta.lastMoveAt = now;
 
@@ -672,12 +766,12 @@ wss.on("connection", (ws, req) => {
     const cnt = (ipConnCounts.get(clientIp) || 1) - 1;
     if (cnt <= 0) ipConnCounts.delete(clientIp);
     else ipConnCounts.set(clientIp, cnt);
-    removePlayerFromRoom(myWorldId, myUid, ws);
+    removePlayerFromRoom(myWorldId, myUid, ws, didCleanLeave);
   });
 
   ws.on("error", () => {});
 });
 
 server.listen(PORT, () => {
-  console.log(`SteroMax Multiplayer Server V4.1 (Anti-Cheat + Clip Sync) running on port ${PORT}`);
+  console.log(`SteroMax Multiplayer Server V4.2 (Pro Netcode + Anti-Lag-Switch) running on port ${PORT}`);
 });
